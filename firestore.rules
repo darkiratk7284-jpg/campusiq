@@ -6,12 +6,12 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function currentUserDoc() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
-    }
-
     function hasProfile() {
       return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function currentUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
     function isApproved() {
@@ -30,10 +30,22 @@ service cloud.firestore {
       return isApproved() && currentUserDoc().role == "student";
     }
 
+    function teacherOwnsSection(secId) {
+      return secId is string
+        && secId != ""
+        && exists(/databases/$(database)/documents/sections/$(secId))
+        && get(/databases/$(database)/documents/sections/$(secId)).data.assignedTeacherId == request.auth.uid;
+    }
+
     function sameClass(docData) {
-      return docData.department == currentUserDoc().department
-        && docData.semester == currentUserDoc().assignedSemester
-        && docData.section == currentUserDoc().assignedSection;
+      return (
+        ("sectionId" in docData && teacherOwnsSection(docData.sectionId))
+        || (
+          docData.department == currentUserDoc().department
+          && docData.semester == currentUserDoc().assignedSemester
+          && docData.section == currentUserDoc().assignedSection
+        )
+      );
     }
 
     function studentMatchesOwnClass(docData) {
@@ -44,14 +56,17 @@ service cloud.firestore {
 
     // ==================== USERS ====================
     match /users/{userId} {
-      // Users can read their own profile; Admins read all; Teachers read students in their assigned class
       allow get: if isSignedIn() && (
         request.auth.uid == userId ||
         isAdmin() ||
         (isTeacher() && resource.data.role == "student" && sameClass(resource.data))
       );
 
-      allow list: if isAdmin() || isTeacher();
+      allow list: if isAdmin() || (
+        isTeacher()
+        && resource.data.role == "student"
+        && resource.data.department == currentUserDoc().department
+      );
 
       // Registration: user can only create their own pending student or teacher profile
       allow create: if isSignedIn()
@@ -60,7 +75,7 @@ service cloud.firestore {
         && request.resource.data.role in ["student", "teacher"]
         && request.resource.data.status == "pending";
 
-      // Updates: Admins can manage all users; Teachers can only approve/reject students in their assigned class
+      // Updates: Admins manage all users; Teachers can only approve/reject pending students in their assigned section
       allow update: if isAdmin() || (
         isTeacher()
         && resource.data.role == "student"
@@ -71,19 +86,34 @@ service cloud.firestore {
         && request.resource.data.section == resource.data.section
         && request.resource.data.status in ["pending", "approved", "rejected"]
         && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(["status", "approvedBy", "approvedAt", "rejectedBy", "rejectedAt", "updatedAt"])
+             .hasOnly(["status", "approvedBy", "approvedAt", "rejectedBy", "rejectedAt", "rejectionReason", "updatedBy", "updatedByName", "updatedAt"])
       );
 
       allow delete: if isAdmin();
     }
 
-    // ==================== DEPARTMENTS & ACADEMIC SESSIONS ====================
+    // ==================== COLLEGE STRUCTURE ====================
     match /departments/{deptId} {
       allow read: if true;
       allow write: if isAdmin();
     }
 
+    match /courses/{courseId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /sections/{sectionId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
     match /academicSessions/{sessionId} {
+      allow read: if isApproved();
+      allow write: if isAdmin();
+    }
+
+    match /examTypes/{examTypeId} {
       allow read: if isApproved();
       allow write: if isAdmin();
     }
@@ -100,10 +130,10 @@ service cloud.firestore {
       );
     }
 
-    // ==================== TIMETABLES (plural + legacy singular) ====================
+    // ==================== TIMETABLES ====================
     match /timetables/{entryId} {
       allow read: if isAdmin() || isTeacher() || (isStudent() && studentMatchesOwnClass(resource.data));
-      allow create: if isAdmin() || (isTeacher() && request.resource.data.teacherId == request.auth.uid);
+      allow create: if isAdmin() || (isTeacher() && request.resource.data.teacherId == request.auth.uid && sameClass(request.resource.data));
       allow update, delete: if isAdmin() || (isTeacher() && resource.data.teacherId == request.auth.uid);
     }
 
@@ -115,28 +145,30 @@ service cloud.firestore {
     // ==================== ASSIGNMENTS ====================
     match /assignments/{assignmentId} {
       allow read: if isAdmin() || isTeacher() || (isStudent() && studentMatchesOwnClass(resource.data));
-      allow create: if isAdmin() || (isTeacher() && request.resource.data.teacherId == request.auth.uid);
+      allow create: if isAdmin() || (isTeacher() && request.resource.data.teacherId == request.auth.uid && sameClass(request.resource.data));
       allow update, delete: if isAdmin() || (isTeacher() && resource.data.teacherId == request.auth.uid);
     }
 
-    // ==================== SUBMISSIONS (new + legacy collection) ====================
+    // ==================== SUBMISSIONS ====================
     match /submissions/{submissionId} {
       allow read: if isAdmin()
         || (isStudent() && resource.data.studentId == request.auth.uid)
-        || (isTeacher() && sameClass(resource.data));
+        || (isTeacher() && (resource.data.teacherId == request.auth.uid || sameClass(resource.data)));
       allow create: if isStudent()
         && request.resource.data.studentId == request.auth.uid
         && request.resource.data.status == "submitted";
       allow update: if isAdmin()
         || (isStudent()
             && resource.data.studentId == request.auth.uid
+            && resource.data.status != "checked"
             && request.resource.data.studentId == request.auth.uid
+            && request.resource.data.status == "submitted"
             && request.resource.data.diff(resource.data).affectedKeys()
-                 .hasOnly(["fileName", "fileUrl", "fileSize", "notes", "submittedAt", "updatedAt", "status"]))
+                 .hasOnly(["fileName", "fileUrl", "fileSize", "notes", "submittedAt", "updatedAt", "updatedBy", "updatedByName", "status", "late"]))
         || (isTeacher()
             && sameClass(resource.data)
             && request.resource.data.diff(resource.data).affectedKeys()
-                 .hasOnly(["status", "feedback", "marksAwarded", "reviewedBy", "reviewedAt", "updatedAt"]));
+                 .hasOnly(["status", "feedback", "marksAwarded", "reviewedBy", "reviewedAt", "updatedAt", "updatedBy", "updatedByName"]));
       allow delete: if isAdmin();
     }
 
@@ -151,8 +183,11 @@ service cloud.firestore {
 
     // ==================== ATTENDANCE ====================
     match /attendanceSessions/{sessionId} {
-      allow read: if isAdmin()
-        || (isTeacher() && sameClass(resource.data))
+      allow get: if isAdmin()
+        || (isTeacher() && (resource == null || resource.data.markedBy == request.auth.uid || sameClass(resource.data)))
+        || (isStudent() && (resource == null || studentMatchesOwnClass(resource.data)));
+      allow list: if isAdmin()
+        || (isTeacher() && (resource.data.markedBy == request.auth.uid || sameClass(resource.data)))
         || (isStudent() && studentMatchesOwnClass(resource.data));
       allow create, update: if isAdmin() || (
         isTeacher()
@@ -164,7 +199,7 @@ service cloud.firestore {
 
     match /attendance/{recordId} {
       allow read: if isAdmin()
-        || (isTeacher() && sameClass(resource.data))
+        || (isTeacher() && (resource.data.teacherId == request.auth.uid || sameClass(resource.data)))
         || (isStudent() && resource.data.studentId == request.auth.uid);
       allow create, update: if isAdmin() || (isTeacher() && sameClass(request.resource.data));
       allow delete: if isAdmin();
@@ -173,7 +208,7 @@ service cloud.firestore {
     // ==================== MARKS (students can NEVER write marks) ====================
     match /marks/{markId} {
       allow read: if isAdmin()
-        || (isStudent() && resource.data.studentId == request.auth.uid)
+        || (isStudent() && resource.data.studentId == request.auth.uid && resource.data.published == true)
         || (isTeacher() && (resource.data.teacherId == request.auth.uid || sameClass(resource.data)));
       allow create: if isAdmin() || (
         isTeacher()
@@ -187,37 +222,60 @@ service cloud.firestore {
       );
     }
 
-    // ==================== ANNOUNCEMENTS & SCHEDULE ====================
+    // ==================== COMMUNICATION, RESOURCES & LOGS ====================
     match /announcements/{announcementId} {
       allow read: if isApproved();
-      allow create, update, delete: if isAdmin() || (
-        isTeacher() && (
-          request.method == "delete"
-            ? resource.data.authorId == request.auth.uid
-            : request.resource.data.authorId == request.auth.uid
-        )
-      );
+      allow create: if isAdmin() || (isTeacher() && request.resource.data.authorId == request.auth.uid);
+      allow update, delete: if isAdmin() || (isTeacher() && resource.data.authorId == request.auth.uid);
     }
 
     match /notices/{noticeId} {
       allow read: if isApproved();
-      allow write: if isAdmin() || isTeacher();
+      allow create: if isAdmin() || (isTeacher() && request.resource.data.authorId == request.auth.uid);
+      allow update, delete: if isAdmin() || (isTeacher() && resource.data.authorId == request.auth.uid);
     }
 
     match /studyMaterials/{materialId} {
       allow read: if isApproved();
-      allow write: if isAdmin() || isTeacher();
+      allow create: if isAdmin() || (isTeacher() && request.resource.data.teacherId == request.auth.uid);
+      allow update, delete: if isAdmin() || (isTeacher() && resource.data.teacherId == request.auth.uid);
+    }
+
+    match /questionPapers/{paperId} {
+      allow read: if isApproved();
+      allow create: if isAdmin() || (isTeacher() && request.resource.data.teacherId == request.auth.uid);
+      allow update, delete: if isAdmin() || (isTeacher() && resource.data.teacherId == request.auth.uid);
     }
 
     match /scheduleEvents/{eventId} {
       allow read: if isApproved();
-      allow create, update, delete: if isAdmin() || (
-        isTeacher() && (
-          request.method == "delete"
-            ? resource.data.teacherId == request.auth.uid
-            : request.resource.data.teacherId == request.auth.uid
-        )
+      allow create: if isAdmin() || (isTeacher() && request.resource.data.teacherId == request.auth.uid && sameClass(request.resource.data));
+      allow update, delete: if isAdmin() || (isTeacher() && resource.data.teacherId == request.auth.uid);
+    }
+
+    match /notifications/{notificationId} {
+      allow read: if isAdmin()
+        || isTeacher()
+        || (
+          isStudent() && (
+            resource.data.targetUserId == request.auth.uid
+            || (
+              !("targetUserId" in resource.data)
+              && (!("targetRole" in resource.data) || resource.data.targetRole in ["all", "student"])
+            )
+          )
+        );
+      allow create: if isAdmin() || isTeacher();
+      allow update: if isAdmin() || (
+        isApproved() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["readBy"])
       );
+      allow delete: if isAdmin();
+    }
+
+    match /activityLogs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isApproved() && request.resource.data.actorId == request.auth.uid;
+      allow update, delete: if false;
     }
   }
 }
